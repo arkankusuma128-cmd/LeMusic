@@ -501,4 +501,348 @@ class MainActivity : Activity() {
             } else {
                 data.data?.let { uris.add(it) }
             }
-            for (u in uris
+            for (u in uris) {
+                try {
+                    contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (e: Exception) {
+                }
+            }
+            addUris(uris, true)
+        } else if (requestCode == 2) {
+            val uri = data.data ?: return
+            val t = tracks.getOrNull(player.currentMediaItemIndex) ?: return
+            val text = try {
+                contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: ""
+            } catch (e: Exception) {
+                ""
+            }
+            val clean = text.removePrefix("\uFEFF")
+            if (clean.isBlank()) {
+                toast("File lirik kosong atau tidak terbaca")
+                return
+            }
+            prefs.edit().putString("lyr_" + t.uri.toString(), clean).apply()
+            setLyrics(clean)
+        }
+    }
+
+    private fun addUris(uris: List<Uri>, autoplay: Boolean) {
+        val fresh = uris.filter { u -> tracks.none { it.uri == u } }
+        if (fresh.isEmpty()) return
+
+        executor.execute {
+            val loaded = ArrayList<Track>()
+            var skipped = 0
+            for (u in fresh) {
+                val n = nameOf(u)
+                val low = n.lowercase()
+                if (!(low.endsWith(".flac") || low.endsWith(".wav"))) {
+                    skipped++
+                    continue
+                }
+                loaded.add(readMeta(u, n))
+            }
+            handler.post {
+                val wasEmpty = player.mediaItemCount == 0
+                for (t in loaded) {
+                    tracks.add(t)
+                    player.addMediaItem(MediaItem.fromUri(t.uri))
+                }
+                trackAdapter.notifyDataSetChanged()
+                saveList()
+                if (loaded.isNotEmpty() && wasEmpty) {
+                    player.prepare()
+                    if (autoplay) player.play()
+                    onTrackChanged()
+                }
+                if (skipped > 0 && autoplay) {
+                    toast("$skipped file dilewati (hanya FLAC dan WAV)")
+                }
+            }
+        }
+    }
+
+    private fun removeTrack(i: Int) {
+        if (i !in tracks.indices) return
+        player.removeMediaItem(i)
+        tracks.removeAt(i)
+        trackAdapter.notifyDataSetChanged()
+        saveList()
+        onTrackChanged()
+        toast("Lagu dihapus dari koleksi")
+    }
+
+    private fun saveList() {
+        prefs.edit().putString("tracks", tracks.joinToString("\n") { it.uri.toString() }).apply()
+    }
+
+    private fun nameOf(uri: Uri): String {
+        try {
+            contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (i >= 0 && c.moveToFirst()) return c.getString(i)
+            }
+        } catch (e: Exception) {
+        }
+        return uri.lastPathSegment ?: "Lagu"
+    }
+
+    // ---------------------------------------------------------------- metadata
+
+    private fun readMeta(uri: Uri, name: String): Track {
+        val ext = name.substringAfterLast('.', "").uppercase()
+        val t = Track(uri, name.substringBeforeLast('.'), "", "", ext, 0, 0, null)
+        val hdr = readHeader(uri, ext)
+        t.rate = hdr[0]
+        t.bits = hdr[1]
+
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(this, uri)
+            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                ?.takeIf { it.isNotBlank() }?.let { t.title = it }
+            val artist = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+                ?: r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST)
+            if (!artist.isNullOrBlank()) t.artist = artist
+            r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM)
+                ?.takeIf { it.isNotBlank() }?.let { t.album = it }
+            val pic = r.embeddedPicture
+            if (pic != null) t.thumb = decode(pic, 160)
+        } catch (e: Exception) {
+        } finally {
+            try {
+                r.release()
+            } catch (e: Exception) {
+            }
+        }
+        return t
+    }
+
+    private fun decode(bytes: ByteArray, target: Int): Bitmap? {
+        val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
+        var s = 1
+        while (o.outWidth / (s * 2) >= target && o.outHeight / (s * 2) >= target) s *= 2
+        val o2 = BitmapFactory.Options().apply { inSampleSize = s }
+        return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o2)
+    }
+
+    private fun readHeader(uri: Uri, ext: String): IntArray {
+        try {
+            val s = contentResolver.openInputStream(uri) ?: return intArrayOf(0, 0)
+            s.use { return parseHeader(it, ext) }
+        } catch (e: Exception) {
+        }
+        return intArrayOf(0, 0)
+    }
+
+    private fun readN(s: InputStream, n: Int): ByteArray {
+        val buf = ByteArray(n)
+        var off = 0
+        while (off < n) {
+            val k = s.read(buf, off, n - off)
+            if (k <= 0) break
+            off += k
+        }
+        return buf.copyOf(off)
+    }
+
+    private fun le16(b: ByteArray, o: Int): Int =
+        (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)
+
+    private fun le32(b: ByteArray, o: Int): Int =
+        (b[o].toInt() and 0xFF) or
+            ((b[o + 1].toInt() and 0xFF) shl 8) or
+            ((b[o + 2].toInt() and 0xFF) shl 16) or
+            ((b[o + 3].toInt() and 0xFF) shl 24)
+
+    // Baca sample rate dan bit depth langsung dari header file (FLAC / WAV).
+    private fun parseHeader(s: InputStream, ext: String): IntArray {
+        val out = intArrayOf(0, 0)
+        if (ext == "FLAC") {
+            val head = readN(s, 10)
+            val buf: ByteArray
+            if (head.size >= 10 && head[0] == 0x49.toByte() && head[1] == 0x44.toByte() && head[2] == 0x33.toByte()) {
+                val size = ((head[6].toInt() and 0x7F) shl 21) or
+                    ((head[7].toInt() and 0x7F) shl 14) or
+                    ((head[8].toInt() and 0x7F) shl 7) or
+                    (head[9].toInt() and 0x7F)
+                var left = size.toLong()
+                while (left > 0) {
+                    val k = s.skip(left)
+                    if (k <= 0) break
+                    left -= k
+                }
+                buf = readN(s, 42)
+            } else {
+                buf = head + readN(s, 32)
+            }
+            if (buf.size >= 22 &&
+                buf[0] == 0x66.toByte() && buf[1] == 0x4C.toByte() &&
+                buf[2] == 0x61.toByte() && buf[3] == 0x43.toByte()
+            ) {
+                val b18 = buf[18].toInt() and 0xFF
+                val b19 = buf[19].toInt() and 0xFF
+                val b20 = buf[20].toInt() and 0xFF
+                val b21 = buf[21].toInt() and 0xFF
+                out[0] = (b18 shl 12) or (b19 shl 4) or (b20 shr 4)
+                out[1] = (((b20 and 1) shl 4) or (b21 shr 4)) + 1
+            }
+        } else if (ext == "WAV") {
+            val buf = readN(s, 4096)
+            if (buf.size >= 36 && String(buf, 0, 4, Charsets.US_ASCII) == "RIFF") {
+                var p = 12
+                while (p + 8 <= buf.size) {
+                    val id = String(buf, p, 4, Charsets.US_ASCII)
+                    val sz = le32(buf, p + 4)
+                    if (id == "fmt " && p + 24 <= buf.size) {
+                        out[0] = le32(buf, p + 12)
+                        out[1] = le16(buf, p + 22)
+                        break
+                    }
+                    if (sz < 0) break
+                    p += 8 + sz + (sz and 1)
+                }
+            }
+        }
+        return out
+    }
+
+    // ---------------------------------------------------------------- lagu aktif
+
+    private fun onTrackChanged() {
+        val t = tracks.getOrNull(player.currentMediaItemIndex)
+        trackAdapter.notifyDataSetChanged()
+        if (t == null) {
+            titleView.text = "Belum ada lagu"
+            artistView.text = ""
+            badge.visibility = View.GONE
+            cover.setImageDrawable(null)
+            setLyrics(null)
+            return
+        }
+        titleView.text = t.title
+        artistView.text = listOf(t.artist, t.album).filter { it.isNotBlank() }.joinToString(" · ")
+
+        val q = qualityText(t)
+        if (q.isNotBlank()) {
+            val hi = isHiRes(t)
+            badge.text = if (hi) "Hi-Res · $q" else q
+            badge.setTextColor(if (hi) ACCENT else MUTED)
+            badge.background = rounded(Color.TRANSPARENT, 12, if (hi) ACCENT else MUTED, 1)
+            badge.visibility = View.VISIBLE
+        } else {
+            badge.visibility = View.GONE
+        }
+
+        loadCover(t)
+        setLyrics(prefs.getString("lyr_" + t.uri.toString(), null))
+    }
+
+    private fun loadCover(t: Track) {
+        executor.execute {
+            var bmp: Bitmap? = null
+            val r = MediaMetadataRetriever()
+            try {
+                r.setDataSource(this, t.uri)
+                val pic = r.embeddedPicture
+                if (pic != null) bmp = decode(pic, 1000)
+            } catch (e: Exception) {
+            } finally {
+                try {
+                    r.release()
+                } catch (e: Exception) {
+                }
+            }
+            handler.post {
+                if (tracks.getOrNull(player.currentMediaItemIndex) === t) {
+                    cover.setImageBitmap(bmp)
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- lirik
+
+    private val lrcRegex = Regex("""\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]""")
+
+    private fun parseLrc(text: String): List<LrcLine> {
+        val out = ArrayList<LrcLine>()
+        for (raw in text.lines()) {
+            val matches = lrcRegex.findAll(raw).toList()
+            if (matches.isEmpty()) continue
+            val content = raw.substring(matches.last().range.last + 1).trim()
+            for (m in matches) {
+                val min = m.groupValues[1].toLong()
+                val sec = m.groupValues[2].toLong()
+                val fracStr = m.groupValues[3]
+                val frac = if (fracStr.isEmpty()) 0L else fracStr.padEnd(3, '0').take(3).toLong()
+                out.add(LrcLine(min * 60000 + sec * 1000 + frac, content))
+            }
+        }
+        out.sortBy { it.timeMs }
+        return out
+    }
+
+    private fun setLyrics(text: String?) {
+        lrc = null
+        lastLyricIdx = -2
+        if (text.isNullOrBlank()) {
+            lyricText.text = "Belum ada lirik untuk lagu ini.\n\nPilih file .lrc (berwaktu) atau .txt di bawah."
+            lyricText.setTextColor(MUTED)
+            return
+        }
+        val parsed = parseLrc(text)
+        if (parsed.isNotEmpty()) {
+            lrc = parsed
+            renderLyrics(player.currentPosition)
+        } else {
+            lyricText.setTextColor(Color.WHITE)
+            lyricText.text = text
+        }
+    }
+
+    private fun renderLyrics(pos: Long) {
+        val lines = lrc ?: return
+        if (lines.isEmpty()) return
+        var idx = -1
+        for (i in lines.indices) {
+            if (lines[i].timeMs <= pos) idx = i else break
+        }
+        if (idx == lastLyricIdx) return
+        lastLyricIdx = idx
+
+        val sb = SpannableStringBuilder()
+        val from = maxOf(0, idx - 2)
+        val to = minOf(lines.size - 1, maxOf(idx, 0) + 4)
+        for (i in from..to) {
+            val start = sb.length
+            sb.append(lines[i].text.ifEmpty { "♪" }).append("\n\n")
+            val cur = i == idx
+            sb.setSpan(
+                ForegroundColorSpan(if (cur) Color.WHITE else MUTED),
+                start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            if (cur) {
+                sb.setSpan(StyleSpan(Typeface.BOLD), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(RelativeSizeSpan(1.25f), start, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        lyricText.text = sb
+    }
+
+    // ---------------------------------------------------------------- loop UI
+
+    private fun tick() {
+        val dur = player.duration
+        val pos = player.currentPosition
+        if (dur > 0 && !dragging) {
+            seekBar.max = dur.toInt()
+            seekBar.progress = pos.toInt()
+            curTime.text = fmt(pos)
+            totTime.text = fmt(dur)
+        }
+        if (lrc != null && lyricsBox.visibility == View.VISIBLE) renderLyrics(pos)
+        handler.postDelayed({ tick() }, 300)
+    }
+}
