@@ -502,4 +502,3 @@ class MainActivity : Activity() {
                 data.data?.let { uris.add(it) }
             }
             for (u in uris
-            
